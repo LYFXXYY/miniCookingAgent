@@ -1,0 +1,54 @@
+import { defineConfig } from 'vite';
+import vue from '@vitejs/plugin-vue';
+import { resolve } from 'path';
+
+// https://vitejs.dev/config/
+export default defineConfig({
+  plugins: [
+    {
+      name: 'serve-root-index',
+      configureServer(server) {
+        server.middlewares.use((req, _res, next) => {
+          if (req.url === '/') {
+            req.url = '/index.html';
+          }
+          next();
+        });
+      },
+    },
+    vue(),
+  ],
+  resolve: {
+    alias: {
+      '@': resolve(__dirname, './src'),
+    },
+  },
+  build: {
+    outDir: 'dist',
+    emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        entryFileNames: 'assets/[name]-[hash].js',
+        chunkFileNames: 'assets/[name]-[hash].js',
+        assetFileNames: 'assets/[name]-[hash].[ext]',
+      },
+    },
+  },
+  server: {
+    host: '0.0.0.0',
+    port: 5173,
+    proxy: {
+      // 代理后端接口，方便开发联调
+      '/auth': 'http://127.0.0.1:8000',
+      '/chat': 'http://127.0.0.1:8000',
+      '/sessions': 'http://127.0.0.1:8000',
+      '/documents': 'http://127.0.0.1:8000',
+      '/retrieval': 'http://127.0.0.1:8000',
+      '/comparisons': 'http://127.0.0.1:8000',
+      '/asr': {
+        target: 'ws://127.0.0.1:8000',
+        ws: true,
+      },
+    },
+  },
+});

@@ -1,0 +1,84 @@
+# ── 环境配置 ──
+.env
+.deploy.env
+.env.local
+*.env.local
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+
+# ── 模型文件（大文件，需要单独下载） ──
+models/
+
+# ── 私有数据与部署凭据 ──
+config/*.xlsx
+*.pem
+*.key
+*.p12
+*.pfx
+.htpasswd*
+
+# ── 运行时数据库 ──
+data/
+
+# ── 前端 ──
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# ── 缓存 ──
+backend/.cache/
+
+# ── 测试输出 ──
+test/test_results.json
+test/test_report.md
+test/multiturn_test_results.json
+test/multiturn_test_report.md
+test/__pycache__/
+test/testdata/
+test/.artifacts/
+
+# ── Claude Code 配置 / 技能（可重新安装） ──
+.claude/
+!.claude/settings.example.json
+.agents/
+skills-lock.json
+
+# ── IDE / 系统 ──
+.vscode/
+.idea/
+*.swp
+*.swo
+*~.tmp
+
+# ── Puppeteer ──
+puppeteer-config.json
+
+# ── Mermaid 渲染临时文件 ──
+doc/call_chain_mermaid/
+doc/call_chain_mermaid_svg/
+doc/mmdc-puppeteer-config.json
+
+# ── Office 临时文件 ──
+~$*
+
+# ── 日志 ──
+*.log
+backend-error.log
+#
+" "
+unpacked_resume/
+
+# ── 版本库不入库的大文件/本地状态（2026-11-15 补） ──
+*.pkl
+*.bak
+.codegraph/
+# OCR 菜谱原书 PDF 与 2 万道原表：体积大且有版权风险，不入库
+reference/inputMenu/

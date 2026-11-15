@@ -1,0 +1,17 @@
+[Unit]
+Description=MiniCookingAgent native production service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__SERVICE_USER__
+WorkingDirectory=__PROJECT_ROOT__
+EnvironmentFile=__ENV_FILE__
+ExecStart=__PYTHON__ -m uvicorn backend.app:app --host 127.0.0.1 --port __APP_PORT__
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew MiniCookingAgent short-lived IP certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/minicookingagent-renew-cert
+TimeoutStartSec=10min
