@@ -1,230 +1,79 @@
-# MiniCookingAgent-Dev
+# MiniCookingAgent
 
-面向网络大模型 API 的中餐菜谱 Agent。后端基于 FastAPI，前端基于 Vue 3；生成模型通过 OpenAI-compatible Chat Completions 接入 Qwen、DeepSeek 或其他兼容服务，菜谱事实由知识图谱和 Excel 混合检索两个独立后端提供。
+**基于知识图谱与 Excel 混合检索的中餐菜谱 Agent**
 
-本分支已经移除 Qwen3-1.7B 本地生成模型、SSH 隧道、文本工具调用解析器和为小模型编写的大量 harness。`gte-large-zh` 仍作为本地 embedding 模型，用于 Excel 向量召回和部分菜谱匹配，不负责生成答案。
+后端使用 FastAPI，前端使用 Vue 3。生成模型通过 OpenAI-compatible Chat Completions 接入，检索结果先投影为统一证据，再交给模型生成回答。知识图谱和 Excel Hybrid 共用同一套工具协议，但拥有独立的会话、检索状态和对比入口。
 
-## 功能概览
+技术栈：Python 3.11 · FastAPI · Vue 3 · SQLite · NetworkX · BM25 · GTE Embedding · RRF · SSE
 
-- 网络大模型：支持 Qwen、DeepSeek 和通用 OpenAI-compatible API。
-- 三路径智能路由：意图分类器本地拦截边界问题，小模型处理闲聊，主模型 Agent 循环处理菜谱查询。
-- 原生工具调用：模型通过 provider 的 `tool_calls` 调用统一的 `search_recipes`。
-- 双检索页面：知识图谱页面和表格 RAG 页面拥有独立会话与状态。
-- KG 检索：支持指定菜品、属性、食材、技法、口味、菜系、推荐和缺失食材等结构化查询。
-- Excel Hybrid：BM25 字符 n-gram、`gte-large-zh` 向量召回和 RRF 融合。
-- 证据约束回答：两个后端投影为统一证据协议，模型只能依据工具结果回答菜谱事实。
-- 候选菜卡片：候选项由服务端创建，具有稳定 ID、会话/后端所有权，并且只能消费一次。
-- 另一种方案再问一次：自动切换到另一后端并发送相同问题，关联同一个 comparison ID。
-- 对比与 CSV：展示 KG/Excel 答案、总耗时、检索耗时、Token、命中证据和数据版本。
-- 结构化记忆：保留当前菜品、候选菜、最近检索和压缩摘要，支持 50%/70%/85% 多级压缩。
-- Typed SSE v2：前端按明确的事件类型消费流式内容、工具、卡片、用量和错误。
-- 历史数据控制：删除会话会物理删除消息、卡片和关联对比数据；对比结果跨重启保留，可通过 API 手动清理。
-- 语音转文字：KG/Excel 两个页面均支持 Qwen3-ASR 实时中文输入，音频仅经后端内存转发且不落盘。
+## 功能
 
-## 当前架构
+- **三路径意图分流**：本地规则拦截厨具、元问题和非烹饪 query；小模型处理闲聊；主模型进入 Agent 循环。
+- **原生工具调用**：主模型通过 provider 的 `tool_calls` 调用统一的 `search_recipes`，循环轮次和工具次数有上限。
+- **双检索后端**：知识图谱支持菜品、食材、技法、口味、菜系、推荐和缺失食材查询；Excel Hybrid 使用 BM25、向量召回和 RRF 融合。
+- **证据约束回答**：两个后端统一投影证据，模型只能基于工具结果描述菜谱事实。
+- **候选菜与跨后端对比**：候选项由服务端生成并校验所有权，可以把同一问题切换到另一后端回答，并导出 CSV。
+- **结构化对话记忆**：保存当前菜品、候选菜、最近检索和压缩摘要，支持多级上下文压缩。
+- **流式可观测性**：Typed SSE v2 向前端发送回答、工具轨迹、候选卡片、Token 用量和错误事件。
+- **语音输入**：支持 Qwen3-ASR 实时转写，音频经后端内存转发，不落盘。
+
+## 架构
 
 ```mermaid
-flowchart TD
-    U["用户 / 候选卡片"] --> PAGE{"独立页面"}
-    PAGE -->|知识图谱| KGSESSION["KG 会话"]
-    PAGE -->|表格 RAG| EXSESSION["Excel 会话"]
-    KGSESSION --> API["POST /chat/stream"]
-    EXSESSION --> API
+flowchart LR
+    UI["Vue 3 前端"] --> API["FastAPI /chat/stream"]
+    API --> ROUTER["意图分流"]
+    ROUTER -->|规则命中| LOCAL["本地模板回答"]
+    ROUTER -->|闲聊| SMALL["小模型"]
+    ROUTER -->|菜谱查询| AGENT["AgentRuntime"]
 
-    API --> INTENT["意图分类器<br/>本地规则，零 API 调用"]
-    INTENT -->|厨具/元问题/非烹饪| META["预置模板回答<br/>~52 tokens"]
-    INTENT -->|闲聊| SMALL["小模型 qwen3.5-flash<br/>~36 tokens"]
-    INTENT -->|菜谱查询| MEM["近期消息 + 结构化状态 + 压缩摘要"]
-    MEM --> AGENT["AgentRuntime<br/>最多 8 轮 / 16 次工具"]
-    AGENT --> MODEL["OpenAIChatCompletionsAdapter<br/>Qwen / DeepSeek"]
-    MODEL -->|native tool_calls| TOOL["search_recipes"]
-
+    AGENT --> TOOL["search_recipes"]
     TOOL --> BIND{"请求绑定后端"}
     BIND -->|kg| KG["知识图谱检索"]
-    BIND -->|excel_hybrid| EXCEL["BM25 + GTE Vector + RRF"]
+    BIND -->|excel_hybrid| EXCEL["BM25 + GTE + RRF"]
+
     KG --> EVIDENCE["统一证据投影"]
     EXCEL --> EVIDENCE
-    EVIDENCE --> MODEL
+    EVIDENCE --> AGENT
 
-    MODEL --> SSE["Typed SSE v2"]
-    META --> SSE
+    AGENT --> SSE["Typed SSE v2"]
+    LOCAL --> SSE
     SMALL --> SSE
-    SSE --> UI["回答 / 卡片 / Trace / Token"]
-    UI --> COMPARE["对比页面 / CSV 导出"]
-    MIC["浏览器麦克风<br/>PCM16 / 16 kHz"] --> ASRWS["/asr/ws<br/>内存转发"]
-    ASRWS --> QWENASR["Qwen3-ASR Realtime"]
-    QWENASR --> INPUT["可编辑输入框"]
+    SSE --> UI
 ```
 
-设计边界：
+关键约束：
 
-1. 前端不能替模型选择 provider，也不能让模型切换检索后端。
-2. `retrieval_backend` 由每次请求绑定为 `kg` 或 `excel_hybrid`，并通过上下文变量隔离并发请求。
-3. 两个后端暴露相同的 `search_recipes` schema，模型不需要理解底层存储差异。
-4. 联网搜索必须同时满足服务端 `ALLOW_WEB_FALLBACK=true` 和请求参数 `allow_web_fallback=true`。
-5. `reasoning_content` 只在一次工具轨迹内部回传给需要它的 provider，不展示、不持久化、不进入摘要。
-
-## 双模型与意图分流
-
-`backend/model_router.py` 在 Agent 循环之前做三路径分流，目标是把非菜谱查询的 token 成本压到最低：
-
-| 路径 | 触发条件 | 处理方 | 实测 Token | 说明 |
-|------|---------|--------|-----------|------|
-| 意图拦截 | 厨具用法 / 元问题 / 非烹饪话题 | 本地规则 + 预置模板 | ~52-57 | 零 API 调用，相比基线节省约 95.8% |
-| 闲聊分流 | 问候、闲聊 | 小模型 `LLM_SMALL_MODEL` | ~36 | 单次调用，不进 Agent 循环 |
-| 菜谱查询 | 其余烹饪相关问题 | 主模型 Agent 循环 | ~3000+ | 完整检索 + 证据约束回答 |
-
-配置方式（`.env`）：
-
-```bash
-LLM_MODEL=qwen3.7-flash          # 主模型：菜谱查询
-LLM_SMALL_MODEL=qwen3.5-flash    # 小模型：闲聊分流（留空则闲聊也走主模型）
-```
-
-三条路径的 SSE `run.completed` 事件都会携带 `model_provider` / `model_name`，前端 Trace 和对比页可区分回答来源（拦截路径为 `local_rules` / `intent_classifier`）。
-
-## 项目结构
-
-```text
-miniCookingAgent-Dev/
-├── backend/
-│   ├── app.py                         # FastAPI、SSE、会话、对比接口
-│   ├── asr_service.py                 # Qwen3-ASR WebSocket 内存代理
-│   ├── model_router.py                # 意图分类器 + 小模型分流（P2）
-│   ├── agent_runtime.py               # 有界 model → tool → model 循环
-│   ├── model_adapter.py               # Qwen/DeepSeek/OpenAI-compatible Adapter
-│   ├── tool_registry.py               # search_recipes / web_search 工具定义
-│   ├── agent_tools.py                 # 工具与检索调度器的连接层
-│   ├── conversation_memory.py         # 结构化状态与三级压缩
-│   ├── card_service.py                # 候选卡片创建、校验、一次性消费
-│   ├── memory_store.py                # 会话运行时缓存
-│   ├── chat_persistence.py            # SQLite 会话、Trace、对比数据
-│   ├── retrieval_context.py           # 请求级后端和联网权限隔离
-│   ├── retrieval_observability.py     # 数据版本、耗时、Token、命中指标
-│   ├── retrieval_backends/
-│   │   ├── __init__.py                # KG / Excel 后端调度
-│   │   └── evidence_projector.py      # 统一证据协议
-│   ├── recipe/                        # 知识图谱查询实现
-│   │   ├── system.py                  # KG 查询系统入口
-│   │   ├── adapter.py                 # 统一 plan → KG
-│   │   ├── handlers.py                # 查询处理器
-│   │   ├── combo.py                   # 食材/技法/口味组合查询
-│   │   ├── recommendation.py          # 推荐查询
-│   │   ├── missing.py                 # 缺失食材查询
-│   │   └── ...
-│   └── excel_rag/
-│       ├── source.py                  # Excel 数据读取与字段清洗
-│       ├── index_builder.py           # 离线索引构建
-│       ├── index_store.py             # 索引加载和缓存
-│       ├── retriever.py               # BM25 + dense + RRF
-│       └── adapter.py                 # 统一 plan → Excel Hybrid
-├── frontend/src/
-│   ├── stores/chat.ts                 # 双通道状态、SSE 解析、自动跨后端提问
-│   ├── stores/sessions.ts             # 后端隔离的会话管理
-│   ├── components/Chat/               # 消息、卡片、Trace、Token
-│   ├── components/ToastContainer.vue  # 全局 Toast 通知
-│   ├── components/ConfirmDialog.vue   # 异步确认对话框
-│   ├── composables/useSpeechInput.ts  # 麦克风采集、PCM转换、转写交互
-│   ├── components/ComparisonReport.vue# 对比与 CSV 页面
-│   └── types/chat.ts                  # SSE v2 和消息类型
-├── config/
-│   ├── 2kg_chem+recipe_fire_12K.pkl   # 默认知识图谱数据
-│   ├── recipe_aliases.json            # 菜名别名
-│   └── recommendation_aliases.json    # 推荐别名
-├── scripts/
-│   ├── build_excel_rag_index.py       # 构建 Excel 混合索引
-│   ├── build_asr_corpus_artifact.py   # 从 records.jsonl 补齐 ASR 词汇制品
-│   ├── deployment_preflight.py        # 环境、模型和完整索引制品检查
-│   ├── build_recommendation_aliases.py
-│   └── build_recommendation_vector_index.py
-├── deploy/nginx/                      # Nginx/HTTPS/WSS 模板与自动安装器
-├── deploy/systemd/                    # 原生生产服务模板
-├── test/                              # 核心回归和专项评测
-├── deploy.sh                          # Linux 公网一键生产部署入口
-├── deploy_uv.sh                       # uv 一键安装
-├── deploy_docker.sh                   # 并行构建 Docker 镜像
-├── start_docker.sh                    # 健康检查、失败回滚与容器启动
-├── Dockerfile                         # 网络模型 + 本地 embedding 运行环境
-├── start.py                           # 本地启动入口
-└── .env.example                       # 配置模板
-```
-
-## 环境要求
-
-- Python 3.11
-- Node.js 18 以上，推荐 20/22
-- npm
-- 可访问所配置的网络模型 API
-- 构建 Excel 向量索引时建议至少 16 GB 内存
-- GPU 不是必需；默认 embedding 可在 CPU 运行
-
-Windows 推荐使用 Git Bash 执行 `deploy_uv.sh`。Docker 启动脚本面向 Ubuntu、WSL 或 Linux shell。
-
-## Linux 公网一键部署（推荐）
-
-当 `.env`、KG 向量参数和 Excel RAG 索引已经放好后，服务器可用一条命令完成 Docker、应用、Nginx、HTTPS/WSS、Basic Auth、证书续期和就绪验收：
-
-```bash
-cp .deploy.env.example .deploy.env
-# 编辑 .deploy.env，至少填写服务器 PUBLIC_IP；模型和 ASR 密钥仍只写入 .env
-sudo bash deploy.sh
-```
-
-默认使用 Docker，并将容器绑定在 `127.0.0.1:5174`，公网只开放 Nginx 的 80/443。首次创建网页账号时，交互终端会要求输入密码；非交互执行则生成随机密码并保存到仅 root 可读的 `/root/minicookingagent-demo-password.txt`。
-
-完整自动化链路包括：
-
-1. 安装最小部署工具及缺失的 Docker；
-2. 从 `records.jsonl` 自动补齐 ASR 领域词汇，并统一检查 `.env`、KG 数据、两个 KG 向量索引和 Excel RAG 全部字段制品；
-3. 并行构建 Docker 依赖/前端/embedding 模型，或用 `--runtime native` 安装 uv 环境并注册 systemd；
-4. 启动新版本并检查网络模型配置、KG 和 Excel Hybrid 是否都 ready；Docker 更新失败会恢复旧容器；
-5. 安装 Nginx、Basic Auth、Let's Encrypt 短期 IP 证书和自动续期 timer；
-6. 验证公网匿名访问返回 `401`，防止绕过演示账号消耗模型或 ASR 配额。
-
-常用变体：
-
-```bash
-sudo bash deploy.sh --skip-build                    # 复用已构建 Docker 镜像
-sudo bash deploy.sh --runtime native                # uv + systemd 原生运行
-bash deploy.sh --no-nginx --no-asr --skip-build     # 仅本机回环地址启动应用
-```
-
-脚本支持 Ubuntu/Debian 和 Alibaba Cloud Linux/RHEL 系列（`apt-get` 或 `dnf`）。云安全组仍需人工仅放行 `22`、`80`、`443`；不要开放 `5174`/`8000`。`.deploy.env` 只存部署参数且被 Git 忽略，API key 必须放在 `.env`。
-
-首次加载本地 embedding 和索引较慢时，可在 `.deploy.env` 调大 `READY_WAIT_SECONDS`（默认 180 秒）；这只控制启动验收等待，不会人为增加检索耗时。
+1. `retrieval_backend` 在请求级绑定为 `kg` 或 `excel_hybrid`，前端和模型不能自行切换。
+2. 两个后端暴露相同的 `search_recipes` schema，底层存储差异对模型隐藏。
+3. 联网搜索同时要求服务端 `ALLOW_WEB_FALLBACK=true` 和请求参数 `allow_web_fallback=true`。
+4. `reasoning_content` 只在单次工具轨迹内回传，不展示、不持久化，也不进入摘要。
 
 ## 快速开始
 
-### 1. 获取代码并进入分支
+### 环境要求
+
+- Python 3.11
+- Node.js 20 或 22，npm
+- 可访问的 OpenAI-compatible 模型 API
+- 构建向量索引时建议至少 16 GB 内存；GPU 不是必需条件
+
+> 开始使用检索页面前，请准备 KG 图数据、Excel 源表、embedding 模型和对应索引，并按 `.env.example` 配置本地路径。
+
+### 1. 获取代码
 
 ```bash
-git clone https://github.com/QDcvd/miniCookingAgent-Demo.git
-cd miniCookingAgent-Demo
-git switch miniCookingAgent-Dev
+git clone https://github.com/LYFXXYY/miniCookingAgent.git
+cd miniCookingAgent
 ```
 
-### 2. 一键安装
+### 2. 安装依赖
 
 ```bash
 bash deploy_uv.sh
 ```
 
-脚本会：
-
-- 创建或复用 `.venv`；
-- 安装 Python 3.11 后端依赖；
-- 执行前端 `npm ci`；
-- 下载本地 `gte-large-zh` embedding 模型；
-- 从 `.env.example` 创建 `.env`（如果不存在）。
-
-常用选项：
-
-```bash
-bash deploy_uv.sh --start          # 安装完成后启动
-bash deploy_uv.sh --start-dev      # 明确启动 Vite + Uvicorn reload
-bash deploy_uv.sh --start-production # 构建前端并由 FastAPI 单端口提供
-bash deploy_uv.sh --build-frontend # 只额外生成 production 前端制品
-```
+脚本会创建或复用 `.venv`、安装后端依赖、执行前端 `npm ci`，并在缺少配置时从 [.env.example](.env.example) 创建 `.env`。embedding 模型按配置下载；离线环境需要提前准备模型文件。
 
 ### 3. 配置模型
 
@@ -233,15 +82,22 @@ bash deploy_uv.sh --build-frontend # 只额外生成 production 前端制品
 ```bash
 LLM_PROVIDER=qwen
 LLM_MODEL=qwen3.7-flash
-LLM_SMALL_MODEL=qwen3.5-flash   # 可选：闲聊分流小模型
-LLM_API_KEY=你的服务端密钥
+LLM_SMALL_MODEL=qwen3.5-flash
+LLM_API_KEY=your-api-key
 ```
 
-### 4. 构建 Excel 混合索引（使用表格 RAG 页面时需要）
+`LLM_BASE_URL` 按服务商的 OpenAI-compatible 端点填写。`LLM_SMALL_MODEL` 可留空，此时闲聊也使用主模型。
 
-```bash
-.venv/bin/python scripts/build_excel_rag_index.py
-```
+### 4. 准备检索数据
+
+- **Excel Hybrid**：默认使用仓库内的 50 条样本 `reference/targetTemplate/final_menu.xlsx`，可直接构建索引；完整数据可替换为同字段工作簿：
+
+  ```bash
+  .venv/bin/python scripts/build_excel_rag_index.py
+  ```
+
+- **知识图谱**：按项目字段要求准备图数据及所需向量制品，并通过 `.env.example` 中的 KG 路径项指定位置。
+- **可选 ASR**：启用语音输入时，需要配置 ASR 服务并准备相应领域词汇制品。
 
 ### 5. 启动
 
@@ -249,21 +105,79 @@ LLM_API_KEY=你的服务端密钥
 bash deploy_uv.sh --start-dev
 ```
 
-后端默认 `http://localhost:8000`，前端开发服务器 `http://localhost:5173`。
+默认地址：
 
-## WSL2 部署
+- 后端：<http://localhost:8000>
+- 前端：<http://localhost:5173>
 
-本项目在 WSL2 (Ubuntu) 中开发与验证：uv 管理 Python 虚拟环境（无 pip），前端 Node 22。环境搭建、依赖安装与故障排查见《WSL部署指南》（位于 Windows 侧 `技术文档/项目demo-main/`）。
+后端和前端端口分别由 `PORT`、`FRONTEND_PORT` 控制。Vite 的 API 代理默认跟随 `PORT`，也可通过 `VITE_API_TARGET` 显式指定。
 
-## 测试与基线
+## 配置说明
+
+完整配置见 [.env.example](.env.example)。常用项如下：
+
+| 配置 | 作用 |
+|------|------|
+| `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_MODEL` | 主模型 provider、兼容端点和模型名 |
+| `LLM_SMALL_MODEL` | 闲聊分流小模型，可留空 |
+| `LLM_API_KEY` | 模型服务密钥，只保存在本地 `.env` |
+| `PORT` / `FRONTEND_PORT` | 后端与前端开发端口 |
+| `VITE_API_TARGET` | 可选，显式覆盖前端 API 代理目标 |
+| `ALLOW_WEB_FALLBACK` | 服务端联网搜索开关，请求侧还需显式允许 |
+| KG / Excel RAG / Embedding 配置 | 检索数据、模型和索引位置 |
+
+`.env` 和运行时制品已被 Git 忽略，不应提交。
+
+## 测试
 
 ```bash
-.venv/bin/python -m pytest test/          # 核心回归
-.venv/bin/python test/run_recall_test.py --phase 1 --backend kg   # KG 召回率评测
+uv pip install pytest --python .venv/bin/python
+.venv/bin/python -m pytest test/
+.venv/bin/python test/run_recall_test.py --phase 1 --backend kg
 ```
 
-当前 KG 召回率基线（2026-11-15，P2 意图分类器 + 双模型后重测）：严格命中率 68%，总通过率 90%。10 项调优与双模型验证的完整记录见《Agent调优分析报告》（位于 Windows 侧 `技术文档/项目demo-main/`）。
+当前验证结果：
 
----
+| 项目 | 结果 | 日期 |
+|------|------|------|
+| 核心回归测试 | 37 passed | 2026-11-24 |
+| KG 召回率基线 | 严格命中 68%，总通过率 90% | 2026-11-15 |
 
-*最后更新：2026-11-14*
+KG 基线使用 P2 意图分类器和双模型配置。召回率评测需要先准备对应 KG 数据与索引。
+
+## 项目结构
+
+```text
+miniCookingAgent/
+├── backend/
+│   ├── app.py                         # FastAPI、SSE、会话与对比接口
+│   ├── model_router.py                # 意图分类与小模型分流
+│   ├── agent_runtime.py               # 有界 Agent 循环
+│   ├── model_adapter.py               # OpenAI-compatible 模型适配
+│   ├── tool_registry.py               # 工具定义
+│   ├── conversation_memory.py         # 结构化状态与上下文压缩
+│   ├── retrieval_backends/            # 双后端调度与证据投影
+│   ├── recipe/                        # 知识图谱查询
+│   └── excel_rag/                     # Excel Hybrid 检索
+├── frontend/
+│   ├── src/stores/                    # 会话、SSE 与跨后端状态
+│   ├── src/components/                # 聊天、卡片、Trace 与对比组件
+│   └── src/composables/               # 语音输入
+├── config/                            # 查询配置、别名与实体规则
+├── reference/targetTemplate/          # 可用于构建索引的菜谱样本
+├── scripts/                           # 索引构建与部署检查
+├── deploy/                            # Nginx 与 systemd 模板
+├── test/                              # 回归测试与召回率评测
+├── deploy.sh                          # Linux 生产部署入口
+├── deploy_uv.sh                       # uv 环境安装入口
+├── Dockerfile
+├── start.py                           # 本地启动入口
+└── .env.example                       # 配置模板
+```
+
+## 数据与模型说明
+
+- 第三方菜谱数据、模型权重和检索索引请按各自许可单独准备。
+- 安装或部署前请确认所使用数据、embedding 模型和生成模型的使用许可。
+- embedding 用于检索召回，不负责生成最终回答。
+- 本地运行产生的 `.env`、`.venv`、数据库和索引不要提交到 Git。
