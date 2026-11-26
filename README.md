@@ -6,8 +6,6 @@
 
 技术栈：Python 3.11 · FastAPI · Vue 3 · SQLite · NetworkX · BM25 · GTE Embedding · RRF · SSE
 
-> **开发与运行位置**：本项目的代码、Git 仓库、Python 虚拟环境、检索索引与运行数据都位于 **WSL2 Ubuntu** 的 `~/project/miniCookingAgent-Demo-miniCookingAgent-Dev` 目录内，一切改动以该 Linux 目录为准。Windows 侧若存在同名目录，只是便于查看的镜像副本，可能落后于仓库；需要在 Windows 直接读取权威文件时，走 `\\wsl.localhost\Ubuntu\home\<用户>\project\miniCookingAgent-Demo-miniCookingAgent-Dev`。
-
 ## 功能
 
 - **三路径意图分流**：本地规则拦截厨具、元问题和非烹饪 query；小模型处理闲聊；主模型进入 Agent 循环。
@@ -58,6 +56,7 @@ flowchart LR
 - Python 3.11
 - Node.js 20 或 22，npm
 - 可访问的 OpenAI-compatible 模型 API
+- 开发与验证环境为 WSL2 Ubuntu，仓库内脚本与路径按 Linux 编写
 - 构建向量索引时建议至少 16 GB 内存；GPU 不是必需条件
 
 > 开始使用检索页面前，请准备 KG 图数据、Excel 源表、embedding 模型和对应索引，并按 `.env.example` 配置本地路径。
