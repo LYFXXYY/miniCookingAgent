@@ -14,11 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from starlette.staticfiles import StaticFiles
 
+from backend import auth_service
 from backend.agent_runtime import AgentRuntime, ToolCall
 from backend.asr_service import handle_asr_websocket
 from backend.card_service import CardStore
@@ -27,6 +28,7 @@ from backend.chat_persistence import (
     export_comparison_csv,
     init_db as init_chat_db,
     list_comparison_rows,
+    runtime_db_path,
     upsert_comparison_result,
 )
 from backend.conversation_memory import MemoryCompactor, empty_session_state
@@ -38,6 +40,7 @@ from backend.memory_store import (
     get_recipe_context,
     get_session,
     list_sessions,
+    session_owner,
     update_recipe_context,
     update_session_title,
 )
@@ -91,7 +94,8 @@ def _get_adapter() -> OpenAIChatCompletionsAdapter:
 def _get_card_store() -> CardStore:
     global _card_store
     if _card_store is None:
-        _card_store = CardStore(PROJECT_ROOT / "data" / "memory.sqlite3")
+        # Single-source the runtime database path so tests can redirect it.
+        _card_store = CardStore(runtime_db_path())
     return _card_store
 
 
@@ -206,9 +210,20 @@ async def _summarize_with_main_model(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _cors_origins() -> list[str]:
+    """Explicit origin list only; a wildcard combined with credentials is never emitted."""
+    configured = [
+        item.strip().rstrip("/")
+        for item in os.getenv("ALLOWED_ORIGINS", "").split(",")
+        if item.strip()
+    ]
+    return configured or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_chat_db()
+    auth_service.init_auth_store()
     _get_card_store()
     yield
 
@@ -216,7 +231,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="MiniCookingAgent-Dev", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -224,60 +239,100 @@ app.add_middleware(
 app.include_router(rag_router)
 
 
-@app.websocket("/asr/ws")
-async def asr_websocket(websocket: WebSocket, client_id: str = ""):
-    await handle_asr_websocket(websocket, client_id)
-
-
 def _get_token_from_header(request: Request) -> str | None:
     auth = request.headers.get("Authorization", "")
     return auth[7:] if auth.startswith("Bearer ") else None
 
 
+def require_user(request: Request) -> dict[str, str]:
+    """FastAPI dependency: every business endpoint needs a valid signed token."""
+    token = _get_token_from_header(request) or request.query_params.get("token")
+    if not token:
+        raise HTTPException(status_code=401, detail="未登录")
+    try:
+        return auth_service.decode_token(token)
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@app.websocket("/asr/ws")
+async def asr_websocket(websocket: WebSocket, client_id: str = "", token: str = ""):
+    try:
+        auth_service.decode_token(token)
+    except auth_service.AuthError:
+        # Reject during the handshake instead of accepting and then closing.
+        await websocket.close(code=4401)
+        return
+    await handle_asr_websocket(websocket, client_id)
+
+
 @app.post("/auth/login", response_model=AuthResponse)
-async def login(body: AuthRequest):
-    return AuthResponse(access_token="dev-token", username=body.username, role=body.role or "user")
+async def login(body: AuthRequest, request: Request):
+    client_host = request.client.host if request.client else ""
+    try:
+        user = auth_service.authenticate(body.username, body.password, client_host=client_host)
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    issued = auth_service.issue_token(user["username"], user["role"])
+    return AuthResponse(access_token=issued["access_token"], username=user["username"], role=user["role"])
 
 
 @app.post("/auth/register", response_model=AuthResponse)
 async def register(body: AuthRequest):
-    return AuthResponse(access_token="dev-token", username=body.username, role=body.role or "user")
+    try:
+        user = auth_service.register_user(
+            body.username, body.password, role=body.role, admin_code=body.admin_code
+        )
+    except auth_service.AuthError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    issued = auth_service.issue_token(user["username"], user["role"])
+    return AuthResponse(access_token=issued["access_token"], username=user["username"], role=user["role"])
 
 
 @app.get("/auth/me", response_model=UserInfo)
-async def me(request: Request):
-    if not _get_token_from_header(request):
-        raise HTTPException(status_code=401, detail="未登录")
-    return UserInfo(username="dev-user", role="user")
+async def me(user: dict[str, str] = Depends(require_user)):
+    return UserInfo(username=user["username"], role=user["role"])
 
 
 @app.get("/sessions")
-async def get_sessions(retrieval_backend: str | None = None):
+async def get_sessions(
+    retrieval_backend: str | None = None,
+    user: dict[str, str] = Depends(require_user),
+):
     if retrieval_backend not in {None, "kg", "excel_hybrid"}:
         raise HTTPException(status_code=422, detail="不支持的检索模式")
-    return {"sessions": list_sessions(retrieval_backend)}
+    return {"sessions": list_sessions(retrieval_backend, owner=user["username"])}
 
 
 @app.get("/sessions/{session_id}")
-async def get_session_detail(session_id: str):
-    if not get_session(session_id):
+async def get_session_detail(session_id: str, user: dict[str, str] = Depends(require_user)):
+    if not get_session(session_id) or session_owner(session_id) != user["username"]:
         raise HTTPException(status_code=404, detail="会话不存在")
     return {"messages": get_messages(session_id)}
 
 
 @app.delete("/sessions/{session_id}")
-async def remove_session(session_id: str):
+async def remove_session(session_id: str, user: dict[str, str] = Depends(require_user)):
+    if not get_session(session_id) or session_owner(session_id) != user["username"]:
+        raise HTTPException(status_code=404, detail="会话不存在")
     if delete_session(session_id):
         return {"message": "会话已删除"}
     raise HTTPException(status_code=404, detail="会话不存在")
 
 
 @app.post("/chat/stream")
-async def chat_stream(body: ChatRequest):
+async def chat_stream(body: ChatRequest, user: dict[str, str] = Depends(require_user)):
     session = get_session(body.session_id)
     if not session:
-        create_session(body.session_id, retrieval_backend=body.retrieval_backend)
+        create_session(
+            body.session_id,
+            retrieval_backend=body.retrieval_backend,
+            owner=user["username"],
+        )
         update_session_title(body.session_id, body.message[:20])
+    elif session_owner(body.session_id) != user["username"]:
+        # Do not distinguish "missing" from "someone else's" for enumeration safety.
+        raise HTTPException(status_code=404, detail="会话不存在")
     elif session.get("retrieval_backend", "kg") != body.retrieval_backend:
         raise HTTPException(status_code=409, detail="该会话属于另一种检索模式，请新建会话。")
 
@@ -626,11 +681,16 @@ async def chat_stream(body: ChatRequest):
 
 @app.get("/retrieval/status")
 async def get_retrieval_status():
+    """Open on purpose: deploy.sh and start_docker.sh poll it as a readiness probe.
+
+    It only exposes version identifiers and readiness flags, never credentials.
+    """
     return {"backends": retrieval_backend_status()}
 
 
 @app.get("/health/model")
 async def model_health():
+    """Open on purpose: deployment readiness check reads `configured` and `missing`."""
     required = ["LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL", "LLM_API_KEY"]
     missing = [name for name in required if not os.getenv(name, "").strip()]
     return {
@@ -642,13 +702,16 @@ async def model_health():
 
 
 @app.get("/comparisons")
-async def get_comparisons():
-    return {"results": list_comparison_rows()}
+async def get_comparisons(user: dict[str, str] = Depends(require_user)):
+    return {"results": list_comparison_rows(owner=user["username"])}
 
 
 @app.post("/comparisons/export")
-async def export_comparisons(body: ComparisonExportRequest):
-    payload = export_comparison_csv(body.comparison_ids or None)
+async def export_comparisons(
+    body: ComparisonExportRequest,
+    user: dict[str, str] = Depends(require_user),
+):
+    payload = export_comparison_csv(body.comparison_ids or None, owner=user["username"])
     filename = f"retrieval-comparison-{time.strftime('%Y%m%d-%H%M%S')}.csv"
     return Response(
         content=payload,
@@ -658,8 +721,13 @@ async def export_comparisons(body: ComparisonExportRequest):
 
 
 @app.delete("/comparisons")
-async def remove_comparisons(body: ComparisonExportRequest):
-    return {"deleted": delete_comparisons(body.comparison_ids)}
+async def remove_comparisons(
+    body: ComparisonExportRequest,
+    user: dict[str, str] = Depends(require_user),
+):
+    if not body.comparison_ids:
+        raise HTTPException(status_code=422, detail="请指定要删除的对比记录")
+    return {"deleted": delete_comparisons(body.comparison_ids, owner=user["username"])}
 
 
 _frontend_dist = PROJECT_ROOT / "frontend" / "dist"

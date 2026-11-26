@@ -290,9 +290,13 @@ export const useChatStore = defineStore('chat', {
       channel.pendingComparisonId = null;
 
       try {
+        const accessToken = localStorage.getItem('accessToken');
         const response = await fetch('/chat/stream', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
           body: JSON.stringify({
             message: text,
             session_id: channel.sessionId,
@@ -303,6 +307,12 @@ export const useChatStore = defineStore('chat', {
           }),
           signal: controller.signal,
         });
+        if (response.status === 401) {
+          // The SSE path bypasses the axios interceptor, so clear and broadcast here.
+          localStorage.removeItem('accessToken');
+          window.dispatchEvent(new CustomEvent('unauthorized'));
+          throw new Error('登录已过期，请重新登录');
+        }
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const reader = response.body?.getReader();
         if (!reader) throw new Error('无法读取响应流');

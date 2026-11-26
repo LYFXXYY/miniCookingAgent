@@ -34,7 +34,11 @@ const getClientId = () => {
 
 const socketUrl = () => {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/asr/ws?client_id=${encodeURIComponent(getClientId())}`;
+  const token = localStorage.getItem('accessToken') || '';
+  return (
+    `${protocol}//${window.location.host}/asr/ws` +
+    `?client_id=${encodeURIComponent(getClientId())}&token=${encodeURIComponent(token)}`
+  );
 };
 
 const downsampleToPcm16 = (input: Float32Array, inputRate: number): ArrayBuffer => {

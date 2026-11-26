@@ -17,6 +17,7 @@ from backend.chat_persistence import (
     init_db as _init_chat_db,
     list_chat_sessions as _list_persisted_sessions,
     load_chat_session as _load_persisted_session,
+    session_owner as _session_owner_persisted,
     update_session_recipe_context as _persist_recipe_context,
     upsert_chat_session,
 )
@@ -40,6 +41,7 @@ def create_session(
     session_id: str,
     title: str = "新对话",
     retrieval_backend: str = "kg",
+    owner: str | None = None,
 ) -> dict:
     """创建新会话（内存 + SQLite）。"""
     now = datetime.now().isoformat()
@@ -49,13 +51,23 @@ def create_session(
         "messages": [],
         "recipe_context": empty_recipe_context(),
         "retrieval_backend": retrieval_backend,
+        "owner": owner or "",
     }
     upsert_chat_session(
         session_id,
         title=title,
         retrieval_backend=retrieval_backend,
+        owner=owner or "",
     )
     return _sessions[session_id]
+
+
+def session_owner(session_id: str) -> str | None:
+    """返回会话归属账号；会话不存在时返回 None。"""
+    cached = _sessions.get(session_id)
+    if cached is not None:
+        return cached.get("owner", "")
+    return _session_owner_persisted(session_id)
 
 
 def get_session(session_id: str) -> Optional[dict]:
@@ -76,14 +88,17 @@ def get_session(session_id: str) -> Optional[dict]:
     return persisted
 
 
-def list_sessions(retrieval_backend: str | None = None) -> list[dict]:
-    """列出所有会话，按更新时间倒序。
+def list_sessions(
+    retrieval_backend: str | None = None,
+    owner: str | None = None,
+) -> list[dict]:
+    """列出会话，按更新时间倒序。
 
     优先从 SQLite 读取（进程重启后 SQLite 是事实来源），
-    合并内存中尚未写入的新 session。
+    合并内存中尚未写入的新 session。传入 owner 时只返回该账号的会话。
     """
     sqlite_sessions = _list_persisted_sessions(
-        retrieval_backend=retrieval_backend
+        retrieval_backend=retrieval_backend, owner=owner
     )
     seen = {s["session_id"] for s in sqlite_sessions}
 
@@ -93,6 +108,8 @@ def list_sessions(retrieval_backend: str | None = None) -> list[dict]:
             retrieval_backend
             and data.get("retrieval_backend", "kg") != retrieval_backend
         ):
+            continue
+        if owner is not None and data.get("owner", "") != owner:
             continue
         if sid not in seen:
             sqlite_sessions.append({

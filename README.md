@@ -112,6 +112,8 @@ bash deploy_uv.sh --start-dev
 
 后端和前端端口分别由 `PORT`、`FRONTEND_PORT` 控制。Vite 的 API 代理默认跟随 `PORT`，也可通过 `VITE_API_TARGET` 显式指定。
 
+首次打开前端会进入登录页，先注册一个账号（用户名 2–32 个字符、密码至少 8 位）即可开始对话。业务接口需要携带登录令牌，`/health/model` 和 `/retrieval/status` 作为部署就绪探针保持开放。注册总量、令牌有效期、管理员邀请码和允许的前端来源分别由 `AUTH_MAX_USERS`、`AUTH_TOKEN_TTL_SECONDS`、`AUTH_ADMIN_CODE`、`ALLOWED_ORIGINS` 控制；未配置 `AUTH_SECRET` 时首次启动会自动生成签名密钥并写入 `data/auth.secret`，该文件已被 Git 忽略。
+
 ## 配置说明
 
 完整配置见 [.env.example](.env.example)。常用项如下：

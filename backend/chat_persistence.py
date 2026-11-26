@@ -29,6 +29,11 @@ def _db_path() -> Path:
     return Path(__file__).resolve().parent.parent / "data" / "memory.sqlite3"
 
 
+def runtime_db_path() -> Path:
+    """公开访问器：运行期共享的 SQLite 文件（会话、对比、卡片、账号同库）。"""
+    return _db_path()
+
+
 @contextmanager
 def _conn():
     db_path = _db_path()
@@ -177,6 +182,12 @@ def init_db():
                 "ALTER TABLE retrieval_comparison_results "
                 "ADD COLUMN index_built_at REAL"
             )
+        if "owner" not in columns:
+            # Sessions created before authentication existed keep an empty owner
+            # and therefore stay invisible to every account (fail closed).
+            conn.execute(
+                "ALTER TABLE chat_sessions ADD COLUMN owner TEXT NOT NULL DEFAULT ''"
+            )
         # Rows support the current live demonstration and CSV export only.
         # Comparison results are now persisted across restarts.
         # To clear manually: DELETE FROM retrieval_comparison_results;
@@ -199,6 +210,7 @@ def upsert_chat_session(
     status: Optional[str] = None,
     recipe_context_json: Optional[str] = None,
     retrieval_backend: Optional[str] = None,
+    owner: Optional[str] = None,
 ) -> dict:
     """插入或更新 chat_sessions 行。"""
     now = _now()
@@ -222,6 +234,9 @@ def upsert_chat_session(
             if retrieval_backend is not None:
                 fields.append("retrieval_backend = ?")
                 params.append(retrieval_backend)
+            if owner is not None:
+                fields.append("owner = ?")
+                params.append(owner)
             params.append(session_id)
             conn.execute(
                 f"UPDATE chat_sessions SET {', '.join(fields)} WHERE id = ?",
@@ -230,14 +245,15 @@ def upsert_chat_session(
         else:
             conn.execute(
                 """INSERT INTO chat_sessions
-                   (id, title, status, recipe_context_json, retrieval_backend, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   (id, title, status, recipe_context_json, retrieval_backend, owner, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     title or "新对话",
                     status or "active",
                     recipe_context_json or "{}",
                     retrieval_backend or "kg",
+                    owner or "",
                     now,
                     now,
                 ),
@@ -288,14 +304,30 @@ def load_chat_session(session_id: str) -> Optional[dict]:
             "messages": messages,
             "recipe_context": recipe_context,
             "retrieval_backend": row["retrieval_backend"],
+            "owner": (row["owner"] if "owner" in row.keys() else "") or "",
         }
+
+
+def session_owner(session_id: str) -> Optional[str]:
+    """Return the owning username, or None when the session does not exist."""
+    with _conn() as conn:
+        row = conn.execute(
+            "SELECT owner FROM chat_sessions WHERE id = ?", (session_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    return row["owner"] or ""
 
 
 def list_chat_sessions(
     limit: int = 50,
     retrieval_backend: str | None = None,
+    owner: str | None = None,
 ) -> list[dict]:
-    """列出 active session 列表，按 updated_at 倒序。"""
+    """列出 active session 列表，按 updated_at 倒序。
+
+    传入 owner 时只返回该账号名下的会话；未拥有的历史会话不会被列出。
+    """
     with _conn() as conn:
         sql = """SELECT id, title, retrieval_backend, updated_at,
                       (SELECT COUNT(*) FROM chat_messages
@@ -307,6 +339,9 @@ def list_chat_sessions(
         if retrieval_backend:
             sql += " AND retrieval_backend = ?"
             params.append(retrieval_backend)
+        if owner is not None:
+            sql += " AND owner = ?"
+            params.append(owner)
         sql += " ORDER BY updated_at DESC LIMIT ?"
         params.append(limit)
         rows = conn.execute(sql, params).fetchall()
@@ -541,16 +576,43 @@ def upsert_comparison_result(
     return {"comparison_id": comparison_id, "retrieval_backend": retrieval_backend}
 
 
-def list_comparison_rows(comparison_ids: list[str] | None = None) -> list[dict]:
+def _comparison_scope(
+    comparison_ids: list[str] | None,
+    owner: str | None,
+) -> tuple[str, list[Any]]:
+    """Build the shared WHERE clause for listing, exporting and deleting rows."""
+    clauses: list[str] = []
+    params: list[Any] = []
+    if comparison_ids:
+        placeholders = ",".join("?" for _ in comparison_ids)
+        clauses.append(f"retrieval_comparison_results.comparison_id IN ({placeholders})")
+        params.extend(comparison_ids)
+    if owner is not None:
+        clauses.append("chat_sessions.owner = ?")
+        params.append(owner)
+    where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where, params
+
+
+def list_comparison_rows(
+    comparison_ids: list[str] | None = None,
+    owner: str | None = None,
+) -> list[dict]:
     """Return normalized rows for history and export."""
     with _conn() as conn:
-        sql = "SELECT * FROM retrieval_comparison_results"
-        params: list[Any] = []
-        if comparison_ids:
-            placeholders = ",".join("?" for _ in comparison_ids)
-            sql += f" WHERE comparison_id IN ({placeholders})"
-            params.extend(comparison_ids)
-        sql += " ORDER BY created_at DESC, comparison_id, retrieval_backend"
+        where, params = _comparison_scope(comparison_ids, owner)
+        joins = (
+            " JOIN chat_sessions ON chat_sessions.id = retrieval_comparison_results.session_id"
+            if owner is not None
+            else ""
+        )
+        sql = (
+            "SELECT retrieval_comparison_results.* FROM retrieval_comparison_results"
+            f"{joins}{where}"
+            " ORDER BY retrieval_comparison_results.created_at DESC,"
+            " retrieval_comparison_results.comparison_id,"
+            " retrieval_comparison_results.retrieval_backend"
+        )
         rows = conn.execute(sql, params).fetchall()
     result: list[dict] = []
     for row in rows:
@@ -565,16 +627,25 @@ def list_comparison_rows(comparison_ids: list[str] | None = None) -> list[dict]:
     return result
 
 
-def delete_comparisons(comparison_ids: list[str]) -> int:
+def delete_comparisons(comparison_ids: list[str], owner: str | None = None) -> int:
     if not comparison_ids:
         return 0
     with _conn() as conn:
-        placeholders = ",".join("?" for _ in comparison_ids)
-        cursor = conn.execute(
-            f"DELETE FROM retrieval_comparison_results "
-            f"WHERE comparison_id IN ({placeholders})",
-            comparison_ids,
-        )
+        where, params = _comparison_scope(comparison_ids, owner)
+        if owner is None:
+            sql = f"DELETE FROM retrieval_comparison_results{where}"
+        else:
+            # SQLite has no JOIN clause on DELETE, so select the target rowids first.
+            joins = (
+                " JOIN chat_sessions"
+                " ON chat_sessions.id = retrieval_comparison_results.session_id"
+            )
+            sql = (
+                "DELETE FROM retrieval_comparison_results WHERE rowid IN ("
+                "SELECT retrieval_comparison_results.rowid"
+                f" FROM retrieval_comparison_results{joins}{where})"
+            )
+        cursor = conn.execute(sql, params)
         return cursor.rowcount
 
 
@@ -582,10 +653,13 @@ def _csv_value(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def export_comparison_csv(comparison_ids: list[str] | None = None) -> bytes:
+def export_comparison_csv(
+    comparison_ids: list[str] | None = None,
+    owner: str | None = None,
+) -> bytes:
     """Pivot normalized comparison rows into one UTF-8-BOM row per question."""
     grouped: dict[str, dict[str, dict]] = {}
-    for item in list_comparison_rows(comparison_ids):
+    for item in list_comparison_rows(comparison_ids, owner=owner):
         grouped.setdefault(item["comparison_id"], {})[
             item["retrieval_backend"]
         ] = item
