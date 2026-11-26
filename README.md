@@ -6,6 +6,8 @@
 
 技术栈：Python 3.11 · FastAPI · Vue 3 · SQLite · NetworkX · BM25 · GTE Embedding · RRF · SSE
 
+> **开发与运行位置**：本项目的代码、Git 仓库、Python 虚拟环境、检索索引与运行数据都位于 **WSL2 Ubuntu** 的 `~/project/miniCookingAgent` 目录内，一切改动以该 Linux 目录为准。Windows 侧若存在同名目录，只是便于查看的镜像副本，可能落后于仓库；需要在 Windows 直接读取权威文件时，走 `\\wsl.localhost\<发行版>\home\<用户>\project\<仓库目录>`。
+
 ## 功能
 
 - **三路径意图分流**：本地规则拦截厨具、元问题和非烹饪 query；小模型处理闲聊；主模型进入 Agent 循环。
